@@ -5,21 +5,27 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("文件归拢")]
 [assembly: AssemblyProduct("文件归拢")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 internal static class FolderPack
 {
-    private const string Title = "文件归拢";
+    internal const string Title = "文件归拢";
     private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FolderPack";
     private static readonly string InstallDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FolderPack");
     private static readonly string ShortcutPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.SendTo), "打包到子文件夹.lnk");
+    private static readonly string SettingsShortcut = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.Programs), "文件归拢快捷键设置.lnk");
+    private static readonly string StartupShortcut = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.Startup), "文件归拢.lnk");
     private static readonly string InstalledExe = Path.Combine(InstallDirectory, "FolderPack.exe");
 
     [STAThread]
@@ -42,16 +48,15 @@ internal static class FolderPack
             {
                 Uninstall();
             }
+            else if (args.Length == 1 && (args[0] == "--hotkeys" || args[0] == "--settings"))
+            {
+                HotkeySession.Run(args[0] == "--settings");
+            }
             else if (quiet || MessageBox.Show(
-                "为当前用户安装「打包到子文件夹」右键命令？",
+                "为当前用户安装「打包到子文件夹」右键命令和快捷键？",
                 Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
             {
-                Install();
-                if (!quiet)
-                {
-                    MessageBox.Show("安装完成。按住 Shift 右键单击所选文件，然后点击「发送到」→「打包到子文件夹」。",
-                        Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
+                Install(quiet);
             }
 
             return 0;
@@ -66,8 +71,9 @@ internal static class FolderPack
         }
     }
 
-    private static void Install()
+    private static void Install(bool quiet)
     {
+        HotkeySession.Stop();
         Directory.CreateDirectory(InstallDirectory);
         string source = Application.ExecutablePath;
         if (!string.Equals(source, InstalledExe, StringComparison.OrdinalIgnoreCase))
@@ -76,8 +82,7 @@ internal static class FolderPack
             try
             {
                 File.Copy(source, staged);
-                if (!Native.MoveFileEx(staged, InstalledExe, 1))
-                    throw FileError(InstalledExe, Marshal.GetLastWin32Error());
+                ReplaceInstalledFile(staged);
             }
             finally { File.Delete(staged); }
         }
@@ -85,34 +90,65 @@ internal static class FolderPack
         using (RegistryKey uninstall = Registry.CurrentUser.CreateSubKey(UninstallKey))
         {
             uninstall.SetValue("DisplayName", Title);
-            uninstall.SetValue("DisplayVersion", "1.0.0");
+            uninstall.SetValue("DisplayVersion", "1.1.0");
             uninstall.SetValue("UninstallString", "\"" + InstalledExe + "\" --uninstall");
             uninstall.SetValue("NoModify", 1);
             uninstall.SetValue("NoRepair", 1);
         }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(ShortcutPath));
+        CreateShortcut(ShortcutPath, "--pack", "将所选文件移入当前目录下的新文件夹");
+        CreateShortcut(SettingsShortcut, "--settings", "设置文件归拢的全局快捷键");
+        CreateShortcut(StartupShortcut, "--hotkeys", "在登录时启用文件归拢快捷键");
+        Process.Start(new ProcessStartInfo(InstalledExe, quiet ? "--hotkeys" : "--settings")
+        {
+            WorkingDirectory = InstallDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = quiet
+        });
+    }
+
+    private static void ReplaceInstalledFile(string staged)
+    {
+        // The previous listener releases its registration just before its process exits.
+        for (int attempt = 0; ; attempt++)
+        {
+            if (Native.MoveFileEx(staged, InstalledExe, 1))
+                return;
+            int error = Marshal.GetLastWin32Error();
+            if (attempt == 20 || (error != 5 && error != 32))
+                throw FileError(InstalledExe, error);
+            Thread.Sleep(100);
+        }
+    }
+
+    private static void CreateShortcut(string path, string arguments, string description)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic shortcut = shell.CreateShortcut(ShortcutPath);
         try
         {
-            shortcut.TargetPath = InstalledExe;
-            shortcut.Arguments = "--pack";
-            shortcut.WorkingDirectory = InstallDirectory;
-            shortcut.IconLocation = Path.Combine(Environment.SystemDirectory, "shell32.dll") + ",3";
-            shortcut.Description = "将所选文件移入当前目录下的新文件夹";
-            shortcut.Save();
+            dynamic shortcut = shell.CreateShortcut(path);
+            try
+            {
+                shortcut.TargetPath = InstalledExe;
+                shortcut.Arguments = arguments;
+                shortcut.WorkingDirectory = InstallDirectory;
+                shortcut.IconLocation = Path.Combine(Environment.SystemDirectory, "shell32.dll") + ",3";
+                shortcut.Description = description;
+                shortcut.Save();
+            }
+            finally { Marshal.ReleaseComObject(shortcut); }
         }
-        finally
-        {
-            Marshal.ReleaseComObject(shortcut);
-            Marshal.ReleaseComObject(shell);
-        }
+        finally { Marshal.ReleaseComObject(shell); }
     }
 
     private static void Uninstall()
     {
+        HotkeySession.Stop();
         File.Delete(ShortcutPath);
+        File.Delete(SettingsShortcut);
+        File.Delete(StartupShortcut);
+        Registry.CurrentUser.DeleteSubKeyTree(HotkeySession.SettingsKey, false);
         Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false);
         if (!Directory.Exists(InstallDirectory))
             return;
